@@ -1,0 +1,215 @@
+{% extends "base.html" %}
+{% block title %}{{ campaign.name }} // cnpjscope{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='vendor/leaflet.css') }}">
+<script src="{{ url_for('static', filename='vendor/leaflet.js') }}"></script>
+<script src="{{ url_for('static', filename='vendor/vis-network.min.js') }}"></script>
+{% endblock %}
+
+{% block body %}
+<div class="crumb mono-sm" style="margin-bottom:10px">
+  <a href="{{ url_for('index') }}">campaigns</a> / {{ campaign.name }}
+</div>
+
+<div style="display:flex;align-items:flex-start;gap:16px;flex-wrap:wrap;margin-bottom:18px">
+  <div style="flex:1;min-width:240px">
+    <div class="eyebrow">campaign</div>
+    <h1>{{ campaign.name }}</h1>
+    {% if campaign.description %}<div class="muted">{{ campaign.description }}</div>{% endif %}
+  </div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="btn-sm" id="btn-refresh" title="Re-fetch every CNPJ from the API">↻ refresh data</button>
+    <button class="btn-sm" id="btn-geocode" title="Resolve addresses to map coordinates">⌖ geocode for map</button>
+    <a class="btn btn-sm" href="{{ url_for('export_campaign', campaign_id=campaign.id) }}"
+       title="Download companies, risk scores and flags as CSV">⤓ csv</a>
+    <a class="btn btn-sm" href="{{ url_for('export_campaign_json', campaign_id=campaign.id) }}"
+       title="Portable JSON export (re-importable)">⤓ json</a>
+    <form method="post" action="{{ url_for('delete_campaign', campaign_id=campaign.id) }}"
+          onsubmit="return confirm('Delete this campaign? CNPJ records stay in the global pool.')">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="btn-sm btn-danger" type="submit">delete</button>
+    </form>
+  </div>
+</div>
+
+<!-- add CNPJs -->
+<div class="panel">
+  <div class="hd"><h2>Add CNPJs</h2>
+    <span class="count" id="progress-label">—</span></div>
+  <div class="bd">
+    <div class="row" style="align-items:flex-start">
+      <div style="flex:2">
+        <label for="cnpjs">paste CNPJs — legacy or 2026 alphanumeric, any separator</label>
+        <textarea id="cnpjs" rows="3"
+          placeholder="35.478.926/0001-71, 11222333000181&#10;12.ABC.345/01DE-35"></textarea>
+      </div>
+      <div style="flex:1">
+        <label for="file">or upload .txt / .csv</label>
+        <input type="file" id="file" accept=".txt,.csv,text/plain"
+               style="padding:7px 0;border:none">
+        <div style="margin-top:10px;display:flex;gap:8px">
+          <button class="btn-primary btn-sm" id="btn-add">+ add &amp; fetch</button>
+          <span class="faint mono-sm" id="add-status"></span>
+        </div>
+      </div>
+    </div>
+    <div class="faint mono-sm" style="margin-top:8px">
+      invalid check-digits are rejected before they reach the fetch queue.
+    </div>
+  </div>
+</div>
+
+<!-- summary tiles -->
+<div class="stats" id="summary" style="margin-bottom:18px">
+  <div class="stat"><div class="n" data-s="total">0</div><div class="l">companies</div></div>
+  <div class="stat warn"><div class="n" data-s="recent">0</div><div class="l">&lt; 1 yr</div></div>
+  <div class="stat bad"><div class="n" data-s="high_risk">0</div><div class="l">high risk</div></div>
+  <div class="stat violet"><div class="n" data-s="rings">0</div><div class="l">rings</div></div>
+  <div class="stat violet"><div class="n" data-s="shared_partner_groups">0</div><div class="l">owner links</div></div>
+  <div class="stat"><div class="n" data-s="shared_address_groups">0</div><div class="l">address links</div></div>
+  <div class="stat"><div class="n" data-s="shared_contact_groups">0</div><div class="l">contact links</div></div>
+  <div class="stat ok"><div class="n" data-s="mapped">0</div><div class="l">geocoded</div></div>
+</div>
+
+<div class="tabs" id="tabs">
+  <button class="tab active" data-tab="graph">correlation map</button>
+  <button class="tab" data-tab="geo">geographic map</button>
+  <button class="tab" data-tab="companies">companies</button>
+  <button class="tab" data-tab="rings">rings</button>
+  <button class="tab" data-tab="clusters">shared attributes</button>
+  <button class="tab" data-tab="insights">insights</button>
+  <button class="tab" data-tab="ops">queue &amp; data</button>
+</div>
+
+<!-- correlation graph -->
+<section class="tabpane active" data-pane="graph">
+  <div class="panel">
+    <div class="hd"><h2>Correlation network</h2>
+      <span class="count">edges are labelled with the exact reason two records link</span></div>
+    <div class="bd">
+      <!-- graph controls -->
+      <div class="graph-controls">
+        <div class="gc-row">
+          <span class="gc-label">signals</span>
+          <span id="dim-filters" class="dim-filters"></span>
+        </div>
+        <div class="gc-row">
+          <label class="gc-check"><input type="checkbox" id="hide-low"> hide low-signal (CEP / capital / prefix / nature)</label>
+          <label class="gc-check">min cluster size
+            <input type="number" id="min-cluster" value="2" min="2" max="20" style="width:54px">
+          </label>
+          <label class="gc-check"><input type="checkbox" id="edge-labels" checked> edge labels</label>
+          <button class="btn btn-sm btn-ghost" id="graph-reset">reset view</button>
+        </div>
+        <div class="gc-row path-row">
+          <span class="gc-label">path</span>
+          <input type="text" id="path-a" placeholder="CNPJ A" class="mono-sm" style="width:160px">
+          <input type="text" id="path-b" placeholder="CNPJ B" class="mono-sm" style="width:160px">
+          <button class="btn btn-sm" id="btn-path">shortest path</button>
+          <button class="btn btn-sm" id="btn-why">why connected?</button>
+          <span class="faint mono-sm" id="path-status"></span>
+        </div>
+        <div id="path-result" class="path-result"></div>
+      </div>
+      <div id="graph"></div>
+      <div class="legend" id="legend"></div>
+    </div>
+  </div>
+</section>
+
+<!-- geographic map -->
+<section class="tabpane" data-pane="geo">
+  <div class="panel">
+    <div class="hd"><h2>Geographic distribution</h2>
+      <span class="count" id="geo-note">red = recent / high risk · run "geocode for map" to populate</span></div>
+    <div class="bd flush"><div id="map"></div></div>
+  </div>
+</section>
+
+<!-- companies table -->
+<section class="tabpane" data-pane="companies">
+  <div class="panel">
+    <div class="hd"><h2>Companies</h2>
+      <input type="search" id="filter-companies" placeholder="filter table…"
+             style="max-width:240px;margin-left:auto"></div>
+    <div class="bd flush scroll">
+      <table id="companies-table">
+        <thead><tr>
+          <th>risk</th><th>razão social</th><th>cnpj</th><th>uf</th>
+          <th>opened</th><th>capital</th><th>top evidence</th><th></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+  <div id="problems"></div>
+</section>
+
+<!-- rings -->
+<section class="tabpane" data-pane="rings">
+  <div class="panel">
+    <div class="hd"><h2>Suspected rings</h2>
+      <span class="count">click a ring to isolate it on the correlation map</span></div>
+    <div class="bd" id="rings"></div>
+  </div>
+</section>
+
+<!-- clusters -->
+<section class="tabpane" data-pane="clusters">
+  <div class="grid cols-2" id="clusters"></div>
+</section>
+
+<!-- insights -->
+<section class="tabpane" data-pane="insights">
+  <div class="grid cols-2" id="insights"></div>
+</section>
+
+<!-- ops: queue + import/export/merge -->
+<section class="tabpane" data-pane="ops">
+  <div class="grid cols-2">
+    <div class="panel">
+      <div class="hd"><h2>Fetch queue</h2><span class="count" id="queue-count">—</span></div>
+      <div class="bd">
+        <div id="queue-bars" class="queue-bars"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+          <button class="btn btn-sm" id="btn-retry-errors">↻ retry errors (this campaign)</button>
+          <button class="btn btn-sm btn-ghost" id="btn-retry-all">↻ re-fetch all (this campaign)</button>
+        </div>
+        <div id="queue-errors" style="margin-top:12px"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="hd"><h2>Import / merge</h2></div>
+      <div class="bd">
+        <label for="import-file">import campaign from CSV or JSON</label>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input type="file" id="import-file" accept=".json,.csv,.txt" style="border:none;padding:6px 0">
+          <button class="btn btn-sm btn-primary" id="btn-import">import</button>
+        </div>
+        <div class="faint mono-sm" id="import-status" style="margin-top:6px"></div>
+        <hr style="border-color:var(--line);margin:16px 0">
+        <label for="merge-dst">merge another campaign into this one</label>
+        <div style="display:flex;gap:8px;align-items:center">
+          <select id="merge-src" style="flex:1">
+            <option value="">— pick a campaign to absorb —</option>
+            {% for c in all_campaigns %}{% if c.id != campaign.id %}
+            <option value="{{ c.id }}">{{ c.name }} ({{ c.cnpj_count }} cnpjs)</option>
+            {% endif %}{% endfor %}
+          </select>
+          <button class="btn btn-sm" id="btn-merge">merge in</button>
+        </div>
+        <div class="faint mono-sm" id="merge-status" style="margin-top:6px"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+  window.CAMPAIGN_ID = {{ campaign.id }};
+</script>
+<script src="{{ url_for('static', filename='campaign.js') }}"></script>
+{% endblock %}
